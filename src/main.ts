@@ -15,6 +15,7 @@ import {
   type State,
 } from './model';
 import { buildSample } from './sample';
+import { applyStroke, lineCells, strokeModeFor, type GridPoint, type StrokeMode } from './stroke';
 
 interface Ui {
   paintColor: ColorId | null; // 色稿画笔，null = 留白
@@ -62,7 +63,20 @@ interface GridOpts {
   colorOf: (r: number, c: number) => ColorId | null;
   classOf?: (r: number, c: number) => string;
   tagOf?: (r: number, c: number) => string;
+  /** 单击（或未拖动时松手）触发 */
   onClick?: (r: number, c: number) => void;
+  /** 传入即启用划笔：按住拖动改一组格，松手才整笔写回 */
+  stroke?: StrokeHandlers;
+}
+interface StrokeHandlers {
+  /** 已收笔的落墨格（起笔判定与预览都以它为准） */
+  getCells: () => CellKey[];
+  /** 预览有变化：只更新这些格的显示，不重画网格与面板 */
+  onPreview: (preview: CellKey[], changed: CellKey[]) => void;
+  /** 松手：整笔写入色版（总能收笔，网格外松手也一样） */
+  onCommit: (preview: CellKey[]) => void;
+  /** 取消：撤下预览、不写回 */
+  onCancel: () => void;
 }
 
 function buildGrid(rows: number, cols: number, opts: GridOpts): HTMLDivElement {
@@ -70,8 +84,10 @@ function buildGrid(rows: number, cols: number, opts: GridOpts): HTMLDivElement {
   g.style.gridTemplateColumns = `repeat(${cols}, 34px)`;
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
-      const b = el('button', 'cell' + (opts.onClick ? '' : ' readonly'));
+      const b = el('button', 'cell' + (opts.onClick || opts.stroke ? '' : ' readonly'));
       b.style.background = colorHex(opts.colorOf(r, c));
+      b.dataset.r = String(r);
+      b.dataset.c = String(c);
       const extra = opts.classOf?.(r, c);
       if (extra) b.classList.add(...extra.split(' ').filter(Boolean));
       const tag = opts.tagOf?.(r, c);
@@ -81,7 +97,211 @@ function buildGrid(rows: number, cols: number, opts: GridOpts): HTMLDivElement {
       g.append(b);
     }
   }
+  if (opts.stroke) attachStroke(g, rows, cols, opts.stroke);
   return g;
+}
+
+/** 指针位置 → 网格坐标；确实落在网格外才返回 null（表示采样断线）。 */
+function pointToCell(
+  g: HTMLDivElement,
+  rows: number,
+  cols: number,
+  x: number,
+  y: number,
+  target: EventTarget | null,
+): GridPoint | null {
+  const fromHit = (): GridPoint | null | undefined => {
+    if (typeof document.elementFromPoint !== 'function') return undefined; // 无命中接口（测试环境）
+    const hit = document.elementFromPoint(x, y);
+    if (hit) {
+      const cell = hit.closest<HTMLElement>('.cell');
+      if (cell && g.contains(cell)) return { r: Number(cell.dataset.r), c: Number(cell.dataset.c) };
+      if (hit === g || g.contains(hit)) return undefined; // 落在网格间隙：交给几何定位
+    }
+    return null; // 命中网格外元素：确实越界
+  };
+  const hit = fromHit();
+  if (hit !== undefined) return hit;
+
+  const rect = g.getBoundingClientRect();
+  if (rect.width > 0 && rect.height > 0) {
+    const style = getComputedStyle(g);
+    const pad = parseFloat(style.paddingLeft) || 0;
+    const gap = parseFloat(style.columnGap) || 0;
+    const cellW = (rect.width - 2 * pad + gap) / cols;
+    const cellH = (rect.height - 2 * pad + gap) / rows;
+    const c = Math.floor((x - rect.left - pad) / (cellW + gap));
+    const r = Math.floor((y - rect.top - pad) / (cellH + gap));
+    return r < 0 || r >= rows || c < 0 || c >= cols ? null : { r, c };
+  }
+
+  // 既无命中接口也量不到尺寸（测试环境）：退回事件目标本身
+  if (target instanceof Element) {
+    const cell = target.closest<HTMLElement>('.cell');
+    if (cell && g.contains(cell)) return { r: Number(cell.dataset.r), c: Number(cell.dataset.c) };
+  }
+  return null;
+}
+
+function diffKeys(a: Iterable<CellKey>, b: Iterable<CellKey>): CellKey[] {
+  const sa = new Set(a);
+  const sb = new Set(b);
+  const out: CellKey[] = [];
+  for (const k of sa) if (!sb.has(k)) out.push(k);
+  for (const k of sb) if (!sa.has(k)) out.push(k);
+  return out;
+}
+
+interface StrokeSession {
+  grid: HTMLDivElement;
+  rows: number;
+  cols: number;
+  mode: StrokeMode; // 起笔格决定：留白整笔加墨，有墨整笔擦除
+  original: CellKey[]; // 起笔时已收笔的落墨格
+  touched: Set<CellKey>; // 本笔经过的格，折返也只记一次
+  last: GridPoint | null; // 上一次有效采样（仅在网格内）；null = 下一采样重新入格
+  start: GridPoint; // 起笔格
+  preview: CellKey[]; // 作用于色版后的预计落墨格（松手才写回）
+  pointerId: number;
+  downX: number; // 起笔指针位置，用于区分单击与拖动
+  downY: number;
+  dragged: boolean; // 曾拉开过阈值：即便又拖回起点也按整笔处理
+  handlers: StrokeHandlers;
+}
+
+let stroke: StrokeSession | null = null;
+let strokeListening = false;
+
+const DRAG_START_DISTANCE = 5; // 松手位移超过此值才算「划一笔」，否则算单击
+
+function isDrag(e: PointerEvent, s: StrokeSession): boolean {
+  if (s.dragged) return true;
+  if (Math.hypot(e.clientX - s.downX, e.clientY - s.downY) >= DRAG_START_DISTANCE) {
+    s.dragged = true;
+    return true;
+  }
+  return false;
+}
+
+function strokeMove(e: PointerEvent): void {
+  const s = stroke;
+  if (!s || e.pointerId !== s.pointerId) return;
+  if (!isDrag(e, s)) return; // 还没拉开距离，仍按单击处理
+  sampleAt(s, e);
+}
+
+/** 在事件位置采样一格，补齐与上一有效采样之间的直线格。 */
+function sampleAt(s: StrokeSession, e: PointerEvent): void {
+  const p = pointToCell(s.grid, s.rows, s.cols, e.clientX, e.clientY, e.target);
+  if (p === null) {
+    s.last = null; // 采到网格外：断开，重新入格后接着画
+    return;
+  }
+  const from: GridPoint = s.last ?? p;
+  const touched = new Set(s.touched);
+  for (const pt of lineCells(from, p)) touched.add(keyOf(pt.r, pt.c));
+  s.last = p;
+  if (touched.size === s.touched.size) return; // 没有新格，不动预览
+  s.touched = touched;
+  const next = applyStroke(s.original, touched, s.mode);
+  const changed = diffKeys(s.preview, next);
+  s.preview = next;
+  s.handlers.onPreview(next, changed);
+}
+
+/** 松手：拖动则整笔写回（网格外松手也能收笔）；未拖动则只切换起笔这一格。 */
+function strokeUp(e: PointerEvent): void {
+  const s = stroke;
+  if (!s || e.pointerId !== s.pointerId) return;
+  const dragged = isDrag(e, s);
+  if (dragged) sampleAt(s, e); // 快速拖动：松手处再补一次采样，避免漏掉末端格
+  endStroke();
+  if (dragged) {
+    s.handlers.onCommit(s.preview);
+  } else {
+    // 单击：只切这一格（整笔即单格，折返/补格均不涉及）
+    s.handlers.onCommit(applyStroke(s.original, [keyOf(s.start.r, s.start.c)], s.mode));
+  }
+}
+
+/** 取消：撤下预览、不写回。 */
+function strokeAbort(): void {
+  const s = stroke;
+  if (!s) return;
+  endStroke();
+  s.handlers.onCancel();
+}
+
+function onPointerCancel(e: PointerEvent): void {
+  if (stroke && e.pointerId === stroke.pointerId) strokeAbort();
+}
+function onLostCapture(e: PointerEvent): void {
+  if (stroke && e.pointerId === stroke.pointerId) strokeAbort();
+}
+
+function startListening(): void {
+  if (strokeListening) return;
+  strokeListening = true;
+  window.addEventListener('pointermove', strokeMove);
+  window.addEventListener('pointerup', strokeUp);
+  window.addEventListener('pointercancel', onPointerCancel);
+  document.addEventListener('lostpointercapture', onLostCapture);
+}
+function stopListening(): void {
+  if (!strokeListening) return;
+  strokeListening = false;
+  window.removeEventListener('pointermove', strokeMove);
+  window.removeEventListener('pointerup', strokeUp);
+  window.removeEventListener('pointercancel', onPointerCancel);
+  document.removeEventListener('lostpointercapture', onLostCapture);
+}
+function endStroke(): void {
+  stroke = null;
+  stopListening();
+}
+
+/** 整体取消当前一笔（Esc/换版/重置/开印）。 */
+function cancelStroke(): void {
+  if (!stroke) return;
+  strokeAbort();
+}
+
+/** 仅丢弃拖动状态、不回调、不重绘（render 自己会重绘，预览随之撤下）。 */
+function dropStroke(): void {
+  if (!stroke) return;
+  endStroke();
+}
+
+/**
+ * 划笔：起笔格留白则整笔加墨、已有墨则整笔擦除；采样间按直线补格，
+ * 折返只改一次；网格外断开，重新入格续画；拖动只更新预览，松手整笔写回。
+ */
+function attachStroke(g: HTMLDivElement, rows: number, cols: number, h: StrokeHandlers): void {
+  const down = (e: PointerEvent): void => {
+    if (e.button !== 0) return;
+    const t = e.target instanceof Element ? e.target : null;
+    const cell = t?.closest<HTMLElement>('.cell');
+    if (!cell || !g.contains(cell)) return;
+    e.preventDefault();
+    const start = { r: Number(cell.dataset.r), c: Number(cell.dataset.c) };
+    const original = [...h.getCells()];
+    const startKey = keyOf(start.r, start.c);
+    const mode = strokeModeFor(original.includes(startKey));
+    const touched = new Set<CellKey>([startKey]);
+    const preview = applyStroke(original, touched, mode);
+    stroke = {
+      grid: g, rows, cols, mode, original, touched, last: start, start, preview,
+      pointerId: e.pointerId, downX: e.clientX, downY: e.clientY, dragged: false, handlers: h,
+    };
+    startListening();
+    try {
+      cell.setPointerCapture?.(e.pointerId);
+    } catch {
+      /* 不支持指针捕获的环境退回窗口级监听 */
+    }
+    h.onPreview(preview, diffKeys(original, preview));
+  };
+  g.addEventListener('pointerdown', down);
 }
 
 // ---------- 各面板 ----------
@@ -220,17 +440,30 @@ function platesPanel(): HTMLElement {
 
   const cur = state.plates.find((pl) => pl.id === ui.currentPlateId);
   if (!state.locked && cur) {
-    p.append(el('div', 'hint', `点击格子填/消版${cur.id}（${colorName(cur.color)}）的预计落墨格：`));
-    const set = new Set(cur.cells);
-    p.append(buildGrid(state.rows, state.cols, {
-      colorOf: (r, c) => (set.has(keyOf(r, c)) ? cur.color : null),
-      onClick: (r, c) => {
-        const k = keyOf(r, c);
-        if (set.has(k)) set.delete(k); else set.add(k);
-        cur.cells = sortCells(set);
-        render();
+    p.append(el('div', 'hint', `按住拖动划一笔改版${cur.id}（${colorName(cur.color)}）的预计落墨格：起笔格留白则整笔加墨，已有墨则整笔擦除；单击仍切换一格。`));
+    const plate = cur;
+    const grid = buildGrid(state.rows, state.cols, {
+      colorOf: (r, c) => (plate.cells.includes(keyOf(r, c)) ? plate.color : null),
+      stroke: {
+        getCells: () => plate.cells,
+        onPreview: (preview, changed) => {
+          // 只更新预览有变化的格，保留原网格与面板
+          const cellEls = [...grid.querySelectorAll<HTMLButtonElement>('.cell')];
+          for (const k of changed) {
+            const [r, c] = k.split(',').map(Number);
+            const b = cellEls[r * state.cols + c];
+            if (!b) continue;
+            b.style.background = colorHex(preview.includes(k) ? plate.color : null);
+          }
+        },
+        onCommit: (preview) => {
+          plate.cells = sortCells(preview);
+          render();
+        },
+        onCancel: () => render(), // 撤下预览（网格按已收笔的 cells 重画）
       },
-    }));
+    });
+    p.append(grid);
   }
   return p;
 }
@@ -455,6 +688,9 @@ function planPanel(d: ReturnType<typeof derive>): HTMLElement {
 // ---------- 渲染 ----------
 
 function render(): void {
+  // 重绘前丢弃进行中的一笔、不写回（Esc/换版/重置/开印等走此路径；
+  // 划笔自身的 commit/cancel 已先结束本笔，此处为空操作）。
+  dropStroke();
   const app = document.getElementById('app')!;
   const d = derive(state); // 实印或签样有任何改动，渲染时全部重算
   app.replaceChildren();
@@ -469,5 +705,13 @@ function render(): void {
   cols.append(left, right);
   app.append(cols);
 }
+
+// Esc 取消当前一笔：撤下预览、不写回。
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (!stroke) return;
+  e.preventDefault();
+  cancelStroke();
+});
 
 render();
